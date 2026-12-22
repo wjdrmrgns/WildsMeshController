@@ -1,9 +1,6 @@
 
--- Wilds Mesh Controller
--- Prototype 0.2.1
-
 local MOD_NAME = "Wilds Mesh Controller"
-local MOD_VERSION = "0.2.1"
+local MOD_VERSION = "0.3.1"
 
 local is_initialized = false
 local show_debug_info = true
@@ -11,18 +8,21 @@ local show_debug_info = true
 local scan_results = {}
 local scan_status = "Not scanned"
 local scan_count = 0
+local component_count = 0
+local candidate_count = 0
 
 local MAX_SCAN_DEPTH = 32
 local MAX_SCAN_OBJECTS = 500
 local MAX_UI_RESULTS = 80
-
--- ========================================
--- Debug Log System
--- ========================================
+local MAX_DIAGNOSTIC_OBJECTS = 5
 
 local LOG_FILE = "WildsMeshController_debug.log"
 local log_buffer = ""
 local log_ready = false
+
+-- ========================================
+-- Logging
+-- ========================================
 
 local function write_log(message)
     message = tostring(message)
@@ -36,16 +36,13 @@ local function write_log(message)
     end)
 
     if not success then
-        log.error(
-            "[WMC] Failed to write log: "
-            .. tostring(error_message)
-        )
+        log_ready = false
+        log.error("[WMC] Log write failed: " .. tostring(error_message))
     else
         log_ready = true
     end
 end
 
--- 새 실행 시 로그 초기화
 local function initialize_log()
     log_buffer = ""
 
@@ -60,17 +57,14 @@ local function initialize_log()
         write_log("Log initialized.")
     else
         log_ready = false
-        log.error(
-            "[WMC] Log initialization failed: "
-            .. tostring(error_message)
-        )
+        log.error("[WMC] Log initialization failed: " .. tostring(error_message))
     end
 end
 
 initialize_log()
 
 -- ========================================
--- Safe Method Call
+-- Safe Calls
 -- ========================================
 
 local function safe_call(object, method, ...)
@@ -88,10 +82,6 @@ local function safe_call(object, method, ...)
 
     return nil
 end
-
--- ========================================
--- Object Information
--- ========================================
 
 local function get_type_name(object)
     if object == nil then
@@ -115,20 +105,29 @@ local function get_type_name(object)
     return "Unknown"
 end
 
-local function get_object_name(transform)
-    local game_object = safe_call(
-        transform,
-        "get_GameObject"
-    )
+local function describe_value(value)
+    if value == nil then
+        return "nil"
+    end
 
+    return "Lua type: " .. type(value)
+        .. " / RE type: " .. get_type_name(value)
+end
+
+-- ========================================
+-- GameObject
+-- ========================================
+
+local function get_game_object(transform)
+    return safe_call(transform, "get_GameObject")
+end
+
+local function get_object_name(game_object)
     if game_object == nil then
         return "[No GameObject]"
     end
 
-    local name = safe_call(
-        game_object,
-        "get_Name"
-    )
+    local name = safe_call(game_object, "get_Name")
 
     if name == nil then
         name = "[Unknown Name]"
@@ -138,7 +137,179 @@ local function get_object_name(transform)
 end
 
 -- ========================================
--- GameObject Hierarchy Scan
+-- Component Detection
+-- ========================================
+
+local function is_mesh_candidate(type_name)
+    local lower_name = string.lower(type_name)
+
+    local keywords = {
+        "mesh",
+        "render",
+        "model",
+        "skinned",
+        "material",
+        "skin"
+    }
+
+    for _, keyword in ipairs(keywords) do
+        if string.find(lower_name, keyword, 1, true) then
+            return true
+        end
+    end
+
+    return false
+end
+
+-- ========================================
+-- Component Diagnostics
+-- ========================================
+
+local function get_components(game_object, object_name, diagnostic)
+    if game_object == nil then
+        return {}
+    end
+
+    if diagnostic then
+        write_log("--------------------------------")
+        write_log("Component scan: " .. object_name)
+        write_log("GameObject: " .. describe_value(game_object))
+    end
+
+    -- Get SystemArray
+    local call_success, component_array = pcall(function()
+        return game_object:call("get_Components")
+    end)
+
+    if diagnostic then
+        write_log("get_Components success: " .. tostring(call_success))
+
+        if call_success then
+            write_log("Array type: " .. describe_value(component_array))
+        else
+            write_log("Array error: " .. tostring(component_array))
+        end
+    end
+
+    if not call_success or component_array == nil then
+        return {}
+    end
+
+    -- Get array size
+    local size_success, array_size = pcall(function()
+        return component_array:get_size()
+    end)
+
+    if not size_success or array_size == nil then
+        if diagnostic then
+            write_log("get_size failed: " .. tostring(array_size))
+        end
+        return {}
+    end
+
+    if diagnostic then
+        write_log("Array size: " .. tostring(array_size))
+    end
+
+    -- Extract elements using zero-based indexing
+    local components = {}
+
+    for index = 0, array_size - 1 do
+        local element_success, component = pcall(function()
+            return component_array:get_element(index)
+        end)
+
+        if element_success and component ~= nil then
+            table.insert(components, component)
+
+            if diagnostic then
+                write_log(
+                    "Element ["
+                    .. tostring(index)
+                    .. "]: "
+                    .. get_type_name(component)
+                )
+            end
+        elseif diagnostic then
+            write_log(
+                "Element ["
+                .. tostring(index)
+                .. "] failed: "
+                .. tostring(component)
+            )
+        end
+    end
+
+    if diagnostic then
+        write_log("Extracted components: " .. tostring(#components))
+    end
+
+    return components
+end
+
+-- ========================================
+-- Component Scanner
+-- ========================================
+
+local function scan_components(game_object, object_name, depth)
+    local diagnostic = scan_count <= MAX_DIAGNOSTIC_OBJECTS
+
+    local components = get_components(
+        game_object,
+        object_name,
+        diagnostic
+    )
+
+    local object_component_count = 0
+
+    for index, component in ipairs(components) do
+        if component ~= nil then
+            local type_name = get_type_name(component)
+
+            object_component_count = object_component_count + 1
+            component_count = component_count + 1
+
+            local candidate = is_mesh_candidate(type_name)
+
+            if candidate then
+                candidate_count = candidate_count + 1
+            end
+
+            local result = {
+                object_name = object_name,
+                type_name = type_name,
+                depth = depth,
+                index = index,
+                candidate = candidate
+            }
+
+            table.insert(scan_results, result)
+
+            local prefix = string.rep("  ", depth + 1)
+            local marker = candidate and " [MESH CANDIDATE]" or ""
+
+            write_log(
+                prefix
+                .. "Component "
+                .. tostring(index)
+                .. ": "
+                .. type_name
+                .. marker
+            )
+        end
+    end
+
+    write_log(
+        string.rep("  ", depth + 1)
+        .. "Component count: "
+        .. tostring(object_component_count)
+    )
+
+    return object_component_count
+end
+
+-- ========================================
+-- Hierarchy Scanner
 -- ========================================
 
 local function scan_children(parent_transform, depth)
@@ -150,10 +321,7 @@ local function scan_children(parent_transform, depth)
         return
     end
 
-    local child = safe_call(
-        parent_transform,
-        "get_Child"
-    )
+    local child = safe_call(parent_transform, "get_Child")
 
     while child ~= nil do
         if scan_count >= MAX_SCAN_OBJECTS then
@@ -163,16 +331,9 @@ local function scan_children(parent_transform, depth)
 
         scan_count = scan_count + 1
 
-        local name = get_object_name(child)
+        local game_object = get_game_object(child)
+        local name = get_object_name(game_object)
         local type_name = get_type_name(child)
-
-        local result = {
-            name = name,
-            type_name = type_name,
-            depth = depth
-        }
-
-        table.insert(scan_results, result)
 
         write_log(
             string.rep("  ", depth)
@@ -182,71 +343,53 @@ local function scan_children(parent_transform, depth)
             .. "]"
         )
 
-        -- 하위 오브젝트 탐색
+        scan_components(game_object, name, depth)
+
         scan_children(child, depth + 1)
 
-        -- 다음 형제 오브젝트
-        child = safe_call(
-            child,
-            "get_Next"
-        )
+        child = safe_call(child, "get_Next")
     end
 end
 
 -- ========================================
--- Player Scan
+-- Player Scanner
 -- ========================================
 
 local function scan_player()
     scan_results = {}
     scan_count = 0
+    component_count = 0
+    candidate_count = 0
+
     scan_status = "Scanning..."
 
     write_log("")
     write_log("================================")
-    write_log("Player scan started.")
+    write_log("Component diagnostic scan started.")
 
     local success, error_message = pcall(function()
-
-        -- PlayerManager
-        local player_manager =
-            sdk.get_managed_singleton("app.PlayerManager")
+        local player_manager = sdk.get_managed_singleton("app.PlayerManager")
 
         if player_manager == nil then
             scan_status = "PlayerManager not found"
             return
         end
 
-        -- Master Player
-        local master_player =
-            safe_call(
-                player_manager,
-                "getMasterPlayer"
-            )
+        local master_player = safe_call(player_manager, "getMasterPlayer")
 
         if master_player == nil then
             scan_status = "MasterPlayer not found"
             return
         end
 
-        -- Player GameObject
-        local player_object =
-            safe_call(
-                master_player,
-                "get_Object"
-            )
+        local player_object = safe_call(master_player, "get_Object")
 
         if player_object == nil then
             scan_status = "Player Object not found"
             return
         end
 
-        -- Player Transform
-        local player_transform =
-            safe_call(
-                player_object,
-                "get_Transform"
-            )
+        local player_transform = safe_call(player_object, "get_Transform")
 
         if player_transform == nil then
             scan_status = "Player Transform not found"
@@ -255,13 +398,9 @@ local function scan_player()
 
         scan_status = "Scanning hierarchy..."
 
-        write_log(
-            "Player type: "
-            .. get_type_name(master_player)
-        )
-
+        write_log("Player type: " .. get_type_name(master_player))
         write_log("Player object found.")
-        write_log("Starting hierarchy scan.")
+        write_log("Starting component diagnostic scan.")
 
         scan_children(player_transform, 1)
 
@@ -276,18 +415,15 @@ local function scan_player()
     end
 
     write_log("Scan status: " .. scan_status)
-
-    write_log(
-        "Objects found: "
-        .. tostring(scan_count)
-    )
-
-    write_log("Player scan finished.")
+    write_log("GameObjects found: " .. tostring(scan_count))
+    write_log("Components found: " .. tostring(component_count))
+    write_log("Mesh candidates: " .. tostring(candidate_count))
+    write_log("Component diagnostic scan finished.")
     write_log("================================")
 end
 
 -- ========================================
--- User Interface
+-- UI
 -- ========================================
 
 local function draw_ui()
@@ -303,16 +439,17 @@ local function draw_ui()
 
     imgui.separator()
 
-    if imgui.button("Scan Player Objects") then
+    if imgui.button("Scan Player Components") then
         scan_player()
     end
 
     imgui.text("Scan status: " .. scan_status)
-    imgui.text("Objects found: " .. tostring(scan_count))
+    imgui.text("GameObjects: " .. tostring(scan_count))
+    imgui.text("Components: " .. tostring(component_count))
+    imgui.text("Mesh candidates: " .. tostring(candidate_count))
 
     imgui.separator()
 
-    -- Checkbox
     local changed, new_value = imgui.checkbox(
         "Show debug information",
         show_debug_info
@@ -325,17 +462,11 @@ local function draw_ui()
     if show_debug_info then
         imgui.separator()
 
-        imgui.text("Debug information")
         imgui.text("Log file: " .. LOG_FILE)
-
-        if log_ready then
-            imgui.text("Log status: Active")
-        else
-            imgui.text("Log status: Failed")
-        end
+        imgui.text("Log status: " .. (log_ready and "Active" or "Failed"))
 
         imgui.separator()
-        imgui.text("Scan Results")
+        imgui.text("Component Results")
 
         local display_count = math.min(
             #scan_results,
@@ -345,27 +476,21 @@ local function draw_ui()
         for i = 1, display_count do
             local result = scan_results[i]
 
-            local indent = string.rep(
-                "  ",
-                result.depth
-            )
+            local marker = result.candidate and " [CANDIDATE]" or ""
 
             imgui.text(
-                indent
-                .. result.name
-                .. " ["
+                result.object_name
+                .. " / "
                 .. result.type_name
-                .. "]"
+                .. marker
             )
         end
 
         if #scan_results > MAX_UI_RESULTS then
             imgui.text(
                 "..."
-                .. tostring(
-                    #scan_results - MAX_UI_RESULTS
-                )
-                .. " more objects. Check the log."
+                .. tostring(#scan_results - MAX_UI_RESULTS)
+                .. " more components. Check the log."
             )
         end
     end
@@ -374,7 +499,7 @@ local function draw_ui()
 end
 
 -- ========================================
--- REFramework Callbacks
+-- REFramework Hooks
 -- ========================================
 
 re.on_draw_ui(function()
