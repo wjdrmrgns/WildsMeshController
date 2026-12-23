@@ -1,11 +1,12 @@
 
 local MOD_NAME = "Wilds Mesh Controller"
-local MOD_VERSION = "0.3.1"
+local MOD_VERSION = "0.4.0"
 
 local is_initialized = false
 local show_debug_info = true
 
 local scan_results = {}
+local mesh_objects = {}
 local scan_status = "Not scanned"
 local scan_count = 0
 local component_count = 0
@@ -275,6 +276,22 @@ local function scan_components(game_object, object_name, depth)
                 candidate_count = candidate_count + 1
             end
 
+            -- Only collect the actual render mesh component.
+            if type_name == "via.render.Mesh" then
+                table.insert(mesh_objects, {
+                    object_name = object_name,
+                    game_object = game_object,
+                    mesh = component,
+                    last_command = "None"
+                })
+
+                write_log(
+                    "[MESH] Registered: "
+                    .. object_name
+                    .. " (via.render.Mesh)"
+                )
+            end
+
             local result = {
                 object_name = object_name,
                 type_name = type_name,
@@ -352,11 +369,52 @@ local function scan_children(parent_transform, depth)
 end
 
 -- ========================================
+-- Mesh Visibility
+-- ========================================
+
+local function set_mesh_draw_state(mesh_entry, visible)
+    if mesh_entry == nil or mesh_entry.game_object == nil then
+        write_log("[MESH] Visibility command failed: invalid GameObject.")
+        return
+    end
+
+    local command_name = visible and "Show" or "Hide"
+
+    local success, error_message = pcall(function()
+        mesh_entry.game_object:call("set_DrawSelf", visible)
+    end)
+
+    if success then
+        mesh_entry.last_command = command_name
+        write_log(
+            "[MESH] "
+            .. command_name
+            .. " command invoked: "
+            .. mesh_entry.object_name
+            .. " / set_DrawSelf("
+            .. tostring(visible)
+            .. ")"
+        )
+    else
+        mesh_entry.last_command = "Failed"
+        write_log(
+            "[MESH] "
+            .. command_name
+            .. " command failed: "
+            .. mesh_entry.object_name
+            .. " / "
+            .. tostring(error_message)
+        )
+    end
+end
+
+-- ========================================
 -- Player Scanner
 -- ========================================
 
 local function scan_player()
     scan_results = {}
+    mesh_objects = {}
     scan_count = 0
     component_count = 0
     candidate_count = 0
@@ -418,6 +476,7 @@ local function scan_player()
     write_log("GameObjects found: " .. tostring(scan_count))
     write_log("Components found: " .. tostring(component_count))
     write_log("Mesh candidates: " .. tostring(candidate_count))
+    write_log("Exact render meshes: " .. tostring(#mesh_objects))
     write_log("Component diagnostic scan finished.")
     write_log("================================")
 end
@@ -447,6 +506,46 @@ local function draw_ui()
     imgui.text("GameObjects: " .. tostring(scan_count))
     imgui.text("Components: " .. tostring(component_count))
     imgui.text("Mesh candidates: " .. tostring(candidate_count))
+
+    imgui.separator()
+
+    imgui.text("Mesh Explorer")
+    imgui.text("Exact via.render.Mesh components: " .. tostring(#mesh_objects))
+
+    if #mesh_objects == 0 then
+        imgui.text("No meshes found. Scan the player first.")
+    else
+        local mesh_display_count = math.min(#mesh_objects, MAX_UI_RESULTS)
+
+        for i = 1, mesh_display_count do
+            local mesh_entry = mesh_objects[i]
+
+            imgui.separator()
+            imgui.text(
+                tostring(i)
+                .. ". "
+                .. mesh_entry.object_name
+            )
+
+            if imgui.button("Hide##mesh_" .. tostring(i)) then
+                set_mesh_draw_state(mesh_entry, false)
+            end
+
+            if imgui.button("Show##mesh_" .. tostring(i)) then
+                set_mesh_draw_state(mesh_entry, true)
+            end
+
+            imgui.text("Last command: " .. mesh_entry.last_command)
+        end
+
+        if #mesh_objects > MAX_UI_RESULTS then
+            imgui.text(
+                "..."
+                .. tostring(#mesh_objects - MAX_UI_RESULTS)
+                .. " more meshes. Check the log."
+            )
+        end
+    end
 
     imgui.separator()
 
