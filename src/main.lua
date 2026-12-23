@@ -1,6 +1,6 @@
 
 local MOD_NAME = "Wilds Mesh Controller"
-local MOD_VERSION = "0.4.0"
+local MOD_VERSION = "0.5.0"
 
 local is_initialized = false
 local show_debug_info = true
@@ -11,6 +11,8 @@ local scan_status = "Not scanned"
 local scan_count = 0
 local component_count = 0
 local candidate_count = 0
+local mesh_count = 0
+local mesh_search_text = ""
 
 local MAX_SCAN_DEPTH = 32
 local MAX_SCAN_OBJECTS = 500
@@ -249,6 +251,28 @@ local function get_components(game_object, object_name, diagnostic)
 end
 
 -- ========================================
+-- Mesh Visibility State
+-- ========================================
+
+local function read_mesh_visibility(entry)
+    if entry == nil or entry.game_object == nil then
+        return nil
+    end
+
+    local success, result = pcall(function()
+        return entry.game_object:call("get_DrawSelf")
+    end)
+
+    if success and type(result) == "boolean" then
+        entry.visible = result
+        return result
+    end
+
+    entry.visible = nil
+    return nil
+end
+
+-- ========================================
 -- Component Scanner
 -- ========================================
 
@@ -276,20 +300,20 @@ local function scan_components(game_object, object_name, depth)
                 candidate_count = candidate_count + 1
             end
 
-            -- Only collect the actual render mesh component.
+            -- Only exact via.render.Mesh components enter the Mesh Explorer.
             if type_name == "via.render.Mesh" then
+                mesh_count = mesh_count + 1
+
                 table.insert(mesh_objects, {
                     object_name = object_name,
                     game_object = game_object,
                     mesh = component,
-                    last_command = "None"
+                    depth = depth,
+                    component_index = index,
+                    last_action = "Not changed",
+                    visible = nil
                 })
-
-                write_log(
-                    "[MESH] Registered: "
-                    .. object_name
-                    .. " (via.render.Mesh)"
-                )
+                read_mesh_visibility(mesh_objects[#mesh_objects])
             end
 
             local result = {
@@ -369,46 +393,6 @@ local function scan_children(parent_transform, depth)
 end
 
 -- ========================================
--- Mesh Visibility
--- ========================================
-
-local function set_mesh_draw_state(mesh_entry, visible)
-    if mesh_entry == nil or mesh_entry.game_object == nil then
-        write_log("[MESH] Visibility command failed: invalid GameObject.")
-        return
-    end
-
-    local command_name = visible and "Show" or "Hide"
-
-    local success, error_message = pcall(function()
-        mesh_entry.game_object:call("set_DrawSelf", visible)
-    end)
-
-    if success then
-        mesh_entry.last_command = command_name
-        write_log(
-            "[MESH] "
-            .. command_name
-            .. " command invoked: "
-            .. mesh_entry.object_name
-            .. " / set_DrawSelf("
-            .. tostring(visible)
-            .. ")"
-        )
-    else
-        mesh_entry.last_command = "Failed"
-        write_log(
-            "[MESH] "
-            .. command_name
-            .. " command failed: "
-            .. mesh_entry.object_name
-            .. " / "
-            .. tostring(error_message)
-        )
-    end
-end
-
--- ========================================
 -- Player Scanner
 -- ========================================
 
@@ -418,6 +402,7 @@ local function scan_player()
     scan_count = 0
     component_count = 0
     candidate_count = 0
+    mesh_count = 0
 
     scan_status = "Scanning..."
 
@@ -476,9 +461,48 @@ local function scan_player()
     write_log("GameObjects found: " .. tostring(scan_count))
     write_log("Components found: " .. tostring(component_count))
     write_log("Mesh candidates: " .. tostring(candidate_count))
-    write_log("Exact render meshes: " .. tostring(#mesh_objects))
+    write_log("Exact via.render.Mesh objects: " .. tostring(mesh_count))
     write_log("Component diagnostic scan finished.")
     write_log("================================")
+end
+
+-- ========================================
+-- Mesh Visibility
+-- ========================================
+
+local function set_mesh_visibility(entry, visible)
+    if entry == nil or entry.game_object == nil then
+        write_log("Mesh visibility failed: GameObject is nil.")
+        return
+    end
+
+    local success, error_message = pcall(function()
+        entry.game_object:call("set_DrawSelf", visible)
+    end)
+
+    if success then
+        entry.visible = visible
+        entry.last_action = visible and "Visible" or "Hidden"
+
+        write_log(
+            "set_DrawSelf("
+            .. tostring(visible)
+            .. ") called for "
+            .. entry.object_name
+            .. " / component "
+            .. tostring(entry.component_index)
+            .. "."
+        )
+    else
+        entry.last_action = "Call failed: " .. tostring(error_message)
+
+        write_log(
+            "set_DrawSelf failed for "
+            .. entry.object_name
+            .. ": "
+            .. tostring(error_message)
+        )
+    end
 end
 
 -- ========================================
@@ -506,44 +530,102 @@ local function draw_ui()
     imgui.text("GameObjects: " .. tostring(scan_count))
     imgui.text("Components: " .. tostring(component_count))
     imgui.text("Mesh candidates: " .. tostring(candidate_count))
+    imgui.text("Exact via.render.Mesh objects: " .. tostring(mesh_count))
 
     imgui.separator()
 
     imgui.text("Mesh Explorer")
-    imgui.text("Exact via.render.Mesh components: " .. tostring(#mesh_objects))
+    imgui.text("Exact via.render.Mesh objects: " .. tostring(#mesh_objects))
+    imgui.text("Search by GameObject name:")
+
+    local search_changed, search_value = imgui.input_text(
+        "##mesh_search",
+        mesh_search_text
+    )
+
+    if search_changed then
+        mesh_search_text = search_value
+    end
 
     if #mesh_objects == 0 then
-        imgui.text("No meshes found. Scan the player first.")
+        imgui.text("No meshes found. Run Scan Player Components.")
     else
-        local mesh_display_count = math.min(#mesh_objects, MAX_UI_RESULTS)
+        local normalized_search = string.lower(mesh_search_text)
+        local displayed_count = 0
+        local matched_count = 0
 
-        for i = 1, mesh_display_count do
-            local mesh_entry = mesh_objects[i]
+        for i = 1, #mesh_objects do
+            local entry = mesh_objects[i]
+            local object_name_lower = string.lower(entry.object_name)
 
-            imgui.separator()
-            imgui.text(
-                tostring(i)
-                .. ". "
-                .. mesh_entry.object_name
-            )
+            if normalized_search == ""
+                or string.find(object_name_lower, normalized_search, 1, true) then
 
-            if imgui.button("Hide##mesh_" .. tostring(i)) then
-                set_mesh_draw_state(mesh_entry, false)
+                matched_count = matched_count + 1
+
+                if displayed_count < MAX_UI_RESULTS then
+                    displayed_count = displayed_count + 1
+
+                    imgui.separator()
+                    imgui.text(
+                        tostring(i)
+                        .. ". "
+                        .. entry.object_name
+                        .. " (depth "
+                        .. tostring(entry.depth)
+                        .. ")"
+                    )
+
+                    if entry.visible == nil then
+                        imgui.text("Visibility: Unknown")
+
+                        if imgui.button("Hide##mesh_hide_" .. tostring(i)) then
+                            set_mesh_visibility(entry, false)
+                        end
+
+                        if imgui.button("Show##mesh_show_" .. tostring(i)) then
+                            set_mesh_visibility(entry, true)
+                        end
+                    else
+                        local visibility_changed, new_visibility = imgui.checkbox(
+                            "Visible##mesh_visibility_" .. tostring(i),
+                            entry.visible
+                        )
+
+                        if visibility_changed then
+                            set_mesh_visibility(entry, new_visibility)
+                        end
+                    end
+
+                    if imgui.button("Refresh state##mesh_refresh_" .. tostring(i)) then
+                        local current_visibility = read_mesh_visibility(entry)
+                        if current_visibility == nil then
+                            entry.last_action = "Visibility read unsupported"
+                        else
+                            entry.last_action = current_visibility and "Visible" or "Hidden"
+                        end
+                    end
+
+                    imgui.text("State: " .. (entry.visible == nil
+                        and "Unknown"
+                        or (entry.visible and "Visible" or "Hidden")))
+                    imgui.text("Last action: " .. entry.last_action)
+                end
             end
-
-            if imgui.button("Show##mesh_" .. tostring(i)) then
-                set_mesh_draw_state(mesh_entry, true)
-            end
-
-            imgui.text("Last command: " .. mesh_entry.last_command)
         end
 
-        if #mesh_objects > MAX_UI_RESULTS then
+        if matched_count == 0 then
+            imgui.text("No meshes match the search.")
+        elseif matched_count > MAX_UI_RESULTS then
             imgui.text(
-                "..."
-                .. tostring(#mesh_objects - MAX_UI_RESULTS)
-                .. " more meshes. Check the log."
+                "Showing "
+                .. tostring(MAX_UI_RESULTS)
+                .. " of "
+                .. tostring(matched_count)
+                .. " matching meshes."
             )
+        else
+            imgui.text("Matching meshes: " .. tostring(matched_count))
         end
     end
 
