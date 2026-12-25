@@ -1,6 +1,6 @@
 
 local MOD_NAME = "Wilds Mesh Controller"
-local MOD_VERSION = "0.5.0"
+local MOD_VERSION = "0.5.1"
 
 local is_initialized = false
 local show_debug_info = true
@@ -254,21 +254,55 @@ end
 -- Mesh Visibility State
 -- ========================================
 
-local function read_mesh_visibility(entry)
-    if entry == nil or entry.game_object == nil then
+local function read_mesh_visibility(entry, diagnostic)
+    if entry == nil then
         return nil
     end
 
-    local success, result = pcall(function()
-        return entry.game_object:call("get_DrawSelf")
-    end)
+    local targets = {
+        { name = "GameObject", object = entry.game_object },
+        { name = "Mesh", object = entry.mesh }
+    }
 
-    if success and type(result) == "boolean" then
-        entry.visible = result
-        return result
+    for _, target in ipairs(targets) do
+        if target.object ~= nil then
+            local success, result = pcall(function()
+                return target.object:call("get_DrawSelf")
+            end)
+
+            if diagnostic then
+                write_log(
+                    "get_DrawSelf on "
+                    .. target.name
+                    .. " for "
+                    .. entry.object_name
+                    .. ": success="
+                    .. tostring(success)
+                    .. ", lua_type="
+                    .. type(result)
+                    .. ", value="
+                    .. tostring(result)
+                )
+            end
+
+            if success and type(result) == "boolean" then
+                entry.visible = result
+                entry.visibility_source = target.name
+                return result
+            end
+        elseif diagnostic then
+            write_log(
+                "get_DrawSelf skipped for "
+                .. target.name
+                .. " on "
+                .. entry.object_name
+                .. " (nil object)"
+            )
+        end
     end
 
     entry.visible = nil
+    entry.visibility_source = nil
     return nil
 end
 
@@ -276,7 +310,7 @@ end
 -- Component Scanner
 -- ========================================
 
-local function scan_components(game_object, object_name, depth)
+local function scan_components(game_object, object_name, depth, parent_name, hierarchy_path)
     local diagnostic = scan_count <= MAX_DIAGNOSTIC_OBJECTS
 
     local components = get_components(
@@ -309,11 +343,15 @@ local function scan_components(game_object, object_name, depth)
                     game_object = game_object,
                     mesh = component,
                     depth = depth,
+                    parent_name = parent_name or "[Player Root]",
+                    hierarchy_path = hierarchy_path or object_name,
                     component_index = index,
                     last_action = "Not changed",
-                    visible = nil
+                    visible = nil,
+                    visibility_source = nil,
+                    last_command = nil
                 })
-                read_mesh_visibility(mesh_objects[#mesh_objects])
+                read_mesh_visibility(mesh_objects[#mesh_objects], true)
             end
 
             local result = {
@@ -353,7 +391,7 @@ end
 -- Hierarchy Scanner
 -- ========================================
 
-local function scan_children(parent_transform, depth)
+local function scan_children(parent_transform, depth, parent_name, parent_path)
     if parent_transform == nil then
         return
     end
@@ -384,9 +422,22 @@ local function scan_children(parent_transform, depth)
             .. "]"
         )
 
-        scan_components(game_object, name, depth)
+        local hierarchy_path
+        if parent_path == nil or parent_path == "" then
+            hierarchy_path = name
+        else
+            hierarchy_path = parent_path .. " / " .. name
+        end
 
-        scan_children(child, depth + 1)
+        scan_components(
+            game_object,
+            name,
+            depth,
+            parent_name,
+            hierarchy_path
+        )
+
+        scan_children(child, depth + 1, name, hierarchy_path)
 
         child = safe_call(child, "get_Next")
     end
@@ -409,6 +460,7 @@ local function scan_player()
     write_log("")
     write_log("================================")
     write_log("Component diagnostic scan started.")
+    write_log("Visibility getter diagnostic: GameObject and Mesh component.")
 
     local success, error_message = pcall(function()
         local player_manager = sdk.get_managed_singleton("app.PlayerManager")
@@ -445,7 +497,7 @@ local function scan_player()
         write_log("Player object found.")
         write_log("Starting component diagnostic scan.")
 
-        scan_children(player_transform, 1)
+        scan_children(player_transform, 1, "[Player Root]", "")
 
         if scan_status == "Scanning hierarchy..." then
             scan_status = "Scan completed"
@@ -481,8 +533,14 @@ local function set_mesh_visibility(entry, visible)
     end)
 
     if success then
-        entry.visible = visible
-        entry.last_action = visible and "Visible" or "Hidden"
+        if entry.visibility_source ~= nil then
+            entry.visible = visible
+        else
+            -- Do not present the last command as a verified current state.
+            entry.visible = nil
+        end
+        entry.last_command = visible
+        entry.last_action = visible and "Show command sent" or "Hide command sent"
 
         write_log(
             "set_DrawSelf("
@@ -575,6 +633,8 @@ local function draw_ui()
                         .. tostring(entry.depth)
                         .. ")"
                     )
+                    imgui.text("Parent: " .. entry.parent_name)
+                    imgui.text("Path: " .. entry.hierarchy_path)
 
                     if entry.visible == nil then
                         imgui.text("Visibility: Unknown")
@@ -598,17 +658,42 @@ local function draw_ui()
                     end
 
                     if imgui.button("Refresh state##mesh_refresh_" .. tostring(i)) then
-                        local current_visibility = read_mesh_visibility(entry)
+                        local current_visibility = read_mesh_visibility(entry, true)
                         if current_visibility == nil then
-                            entry.last_action = "Visibility read unsupported"
+                            entry.last_action = "Getter unavailable / non-boolean"
+                            write_log(
+                                "Visibility refresh failed for "
+                                .. entry.object_name
+                                .. ". No boolean getter result."
+                            )
                         else
                             entry.last_action = current_visibility and "Visible" or "Hidden"
+                            write_log(
+                                "Visibility refreshed for "
+                                .. entry.object_name
+                                .. ": "
+                                .. tostring(current_visibility)
+                                .. " via "
+                                .. tostring(entry.visibility_source)
+                            )
                         end
                     end
 
-                    imgui.text("State: " .. (entry.visible == nil
-                        and "Unknown"
-                        or (entry.visible and "Visible" or "Hidden")))
+                    if entry.visible == nil then
+                        imgui.text("Verified state: Unknown")
+                        if entry.last_command ~= nil then
+                            imgui.text(
+                                "Last command: "
+                                .. (entry.last_command and "Show" or "Hide")
+                            )
+                        end
+                    else
+                        imgui.text(
+                            "Verified state: "
+                            .. (entry.visible and "Visible" or "Hidden")
+                        )
+                        imgui.text("Read from: " .. entry.visibility_source)
+                    end
                     imgui.text("Last action: " .. entry.last_action)
                 end
             end
